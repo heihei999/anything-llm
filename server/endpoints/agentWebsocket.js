@@ -12,8 +12,6 @@ const { safeJsonParse } = require("../utils/http");
 function relayToSocket(message) {
   if (this.handleFeedback) return this?.handleFeedback?.(message);
   if (this.handleToolApproval) return this?.handleToolApproval?.(message);
-  if (this.handleClarificationResponse)
-    return this?.handleClarificationResponse?.(message);
   this.checkBailCommand(message);
 }
 
@@ -33,6 +31,8 @@ function agentWebsocket(app) {
 
       socket.on("message", relayToSocket);
       socket.on("close", () => {
+        socket.removeListener("message", relayToSocket);
+        if (agentHandler.aibitat) agentHandler.aibitat.abort();
         agentHandler.closeAlert();
         WorkspaceAgentInvocation.close(String(request.params.uuid));
         return;

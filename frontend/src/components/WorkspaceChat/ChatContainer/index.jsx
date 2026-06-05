@@ -6,7 +6,10 @@ import PromptInput, {
   PROMPT_INPUT_ID,
 } from "./PromptInput";
 import Workspace from "@/models/workspace";
-import handleChat, { ABORT_STREAM_EVENT } from "@/utils/chat";
+import handleChat, {
+  ABORT_STREAM_EVENT,
+  cacheStreamingHistory,
+} from "@/utils/chat";
 import { isMobile } from "react-device-detect";
 import { SidebarMobileHeader } from "../../Sidebar";
 import { useNavigate } from "react-router-dom";
@@ -31,11 +34,9 @@ import { useTranslation } from "react-i18next";
 import paths from "@/utils/paths";
 import QuickActions from "@/components/lib/QuickActions";
 import SuggestedMessages from "@/components/lib/SuggestedMessages";
-import ChatSettingsMenu from "./ChatSettingsMenu";
+import TextSizeMenu from "./TextSizeMenu";
 import WorkspaceModelPicker from "./WorkspaceModelPicker";
-import { ChatSidebarProvider } from "./ChatSidebar";
-import SourcesSidebar from "./SourcesSidebar";
-import MemoriesSidebar from "./MemoriesSidebar";
+import SourcesSidebar, { SourcesSidebarProvider } from "./SourcesSidebar";
 
 export default function ChatContainer({
   workspace,
@@ -52,29 +53,8 @@ export default function ChatContainer({
   const { chatHistoryRef } = useChatContainerQuickScroll();
   const pendingMessageChecked = useRef(false);
   const pendingResetRef = useRef(false);
-  const activeThreadSlug = threadSlug;
-
-  const isEmpty =
-    chatHistory.length === 0 && !sessionStorage.getItem(PENDING_HOME_MESSAGE);
-
-  /**
-   * Keep chat history bottom-padding in sync with the prompt input's
-   * actual rendered height so expanding input never covers messages.
-   */
-  useEffect(() => {
-    if (isEmpty) return;
-    const wrapper = document.getElementById("prompt-input-wrapper");
-    const chatEl = document.getElementById("chat-history");
-    if (!wrapper || !chatEl) return;
-
-    const observer = new ResizeObserver(([entry]) => {
-      const inputHeight =
-        entry.borderBoxSize?.[0]?.blockSize ?? entry.target.offsetHeight;
-      chatEl.style.paddingBottom = `${inputHeight}px`;
-    });
-    observer.observe(wrapper);
-    return () => observer.disconnect();
-  }, [isEmpty]);
+  const chatHistoryRefForEffect = useRef(chatHistory);
+  chatHistoryRefForEffect.current = chatHistory;
 
   const { listening, resetTranscript } = useSpeechRecognition({
     clearTranscriptOnListen: true,
@@ -102,24 +82,7 @@ export default function ChatContainer({
 
     // Clear the localStorage draft for this thread/workspace so that if the
     // PromptInput remounts (empty→chat transition), it won't restore stale text
-    clearPromptInputDraft(activeThreadSlug ?? workspace.slug);
-
-    // If we're on a bare workspace route (no thread) and no chats exist yet,
-    // create a new thread and navigate to it — mimicking Home page behavior.
-    if (!activeThreadSlug && chatHistory.length === 0) {
-      const { thread } = await Workspace.threads.new(workspace.slug);
-      if (thread) {
-        sessionStorage.setItem(
-          PENDING_HOME_MESSAGE,
-          JSON.stringify({
-            message: currentMessage,
-            attachments: parseAttachments(),
-          })
-        );
-        navigate(paths.workspace.thread(workspace.slug, thread.slug));
-        return;
-      }
-    }
+    clearPromptInputDraft(threadSlug ?? workspace.slug);
 
     const prevChatHistory = [
       ...chatHistory,
@@ -138,6 +101,7 @@ export default function ChatContainer({
     ];
 
     if (listening) {
+      // Stop the mic if the send button is clicked
       endSTTSession();
     }
     setChatHistory(prevChatHistory);
@@ -151,16 +115,14 @@ export default function ChatContainer({
   }
 
   const regenerateAssistantMessage = (chatId) => {
-    const filteredHistory = chatHistory.slice(0, -1);
-    const lastUserMessage = filteredHistory.findLast(
-      (msg) => msg.role === "user"
-    );
+    const updatedHistory = chatHistory.slice(0, -1);
+    const lastUserMessage = updatedHistory.slice(-1)[0];
     Workspace.deleteChats(workspace.slug, [chatId])
       .then(() =>
         sendCommand({
           text: lastUserMessage.content,
           autoSubmit: true,
-          history: filteredHistory,
+          history: updatedHistory,
           attachments: lastUserMessage?.attachments,
         })
       )
@@ -206,24 +168,10 @@ export default function ChatContainer({
 
     if (!text || text === "") return false;
 
-    // If on a bare workspace route with no thread and no chat yet, create a
-    // virtual thread and navigate — same as handleSubmit does.
-    if (!activeThreadSlug && chatHistory.length === 0 && history.length === 0) {
-      const { thread } = await Workspace.threads.new(workspace.slug);
-      if (thread) {
-        sessionStorage.setItem(
-          PENDING_HOME_MESSAGE,
-          JSON.stringify({ message: text, attachments })
-        );
-        navigate(paths.workspace.thread(workspace.slug, thread.slug));
-        return;
-      }
-    }
-
     // Clear the localStorage draft so that if the PromptInput remounts
     // (e.g. /reset causing empty→chat or chat→empty transitions),
     // it won't restore stale text.
-    clearPromptInputDraft(activeThreadSlug ?? workspace.slug);
+    clearPromptInputDraft(threadSlug ?? workspace.slug);
 
     // If we are auto-submitting
     // Then we can replace the current text since this is not accumulating.
@@ -283,13 +231,20 @@ export default function ChatContainer({
   }, [workspace?.slug]);
 
   useEffect(() => {
+    const abortController = new AbortController();
+
     async function fetchReply() {
+      const _chatHistory = chatHistoryRefForEffect.current;
       const promptMessage =
-        chatHistory.length > 0 ? chatHistory[chatHistory.length - 1] : null;
-      const remHistory = chatHistory.length > 0 ? chatHistory.slice(0, -1) : [];
-      var _chatHistory = [...remHistory];
+        _chatHistory.length > 0 ? _chatHistory[_chatHistory.length - 1] : null;
+      const remHistory = _chatHistory.length > 0 ? _chatHistory.slice(0, -1) : [];
+      var _chatHistoryArr = [...remHistory];
 
       // Override hook for new messages to now go to agents until the connection closes
+      // Register _chatHistory in the streaming cache so that switching threads
+      // and switching back will restore in-progress streaming messages.
+      cacheStreamingHistory(workspace.slug, threadSlug, _chatHistoryArr);
+
       if (!!websocket) {
         if (!promptMessage || !promptMessage?.userMessage) return false;
         const attachments = promptMessage?.attachments ?? parseAttachments();
@@ -319,7 +274,7 @@ export default function ChatContainer({
 
       await Workspace.multiplexStream({
         workspaceSlug: workspace.slug,
-        threadSlug: activeThreadSlug,
+        threadSlug,
         prompt: promptMessage.userMessage,
         chatHandler: (chatResult) =>
           handleChat(
@@ -327,15 +282,23 @@ export default function ChatContainer({
             setLoadingResponse,
             setChatHistory,
             remHistory,
-            _chatHistory,
+            _chatHistoryArr,
             setSocketId
           ),
         attachments,
+        abortSignal: abortController.signal,
       });
       return;
     }
     loadingResponse === true && fetchReply();
-  }, [loadingResponse, chatHistory, workspace]);
+
+    // Abort the SSE connection when this effect cleans up (e.g. component
+    // unmounts due to thread switch). This triggers the server-side
+    // persistOrphanedStream flow to save the complete response.
+    return () => {
+      if (!abortController.signal.aborted) abortController.abort();
+    };
+  }, [loadingResponse, workspace]);
 
   // TODO: Simplify this WSS stuff
   useEffect(() => {
@@ -430,67 +393,63 @@ export default function ChatContainer({
     };
   }, [socketId]);
 
+  const isEmpty =
+    chatHistory.length === 0 && !sessionStorage.getItem(PENDING_HOME_MESSAGE);
+
   if (isEmpty) {
     return (
-      <ChatSidebarProvider>
-        <div
-          style={{ height: isMobile ? "100%" : "calc(100% - 32px)" }}
-          className="relative flex md:ml-[2px] md:mr-[16px] md:my-[16px] w-full h-full z-[2]"
-        >
-          <ChatSettingsMenu />
-          <div className="flex-1 min-w-0 transition-all duration-500 relative md:rounded-[16px] bg-zinc-900 light:bg-white w-full h-full overflow-hidden border-none light:border-solid light:border light:border-theme-modal-border">
-            {isMobile && <SidebarMobileHeader />}
-            <WorkspaceModelPicker workspaceSlug={workspace.slug} />
-            <DnDFileUploaderWrapper>
-              <div className="flex flex-col h-full w-full items-center justify-center">
-                <div className="flex flex-col items-center w-full max-w-[750px]">
-                  <h1 className="text-white text-xl md:text-2xl mb-11 text-center">
-                    {t("main-page.greeting")}
-                  </h1>
-                  <PromptInput
-                    workspace={workspace}
-                    submit={handleSubmit}
-                    isStreaming={loadingResponse}
-                    sendCommand={sendCommand}
-                    attachments={files}
-                    centered={true}
-                  />
-                  <QuickActions
-                    hasAvailableWorkspace={!!workspace}
-                    onCreateAgent={() => navigate(paths.settings.agentSkills())}
-                    onEditWorkspace={() =>
-                      navigate(
-                        paths.workspace.settings.generalAppearance(
-                          workspace.slug
-                        )
-                      )
-                    }
-                    onUploadDocument={() =>
-                      document.getElementById("dnd-chat-file-uploader")?.click()
-                    }
-                  />
-                </div>
-                <SuggestedMessages
-                  suggestedMessages={workspace?.suggestedMessages}
-                  sendCommand={sendCommand}
-                />
-              </div>
-            </DnDFileUploaderWrapper>
-            <ChatTooltips />
+      <div
+        style={{ height: isMobile ? "100%" : "calc(100% - 32px)" }}
+        className="transition-all duration-500 relative md:ml-[2px] md:mr-[16px] md:my-[16px] md:rounded-[16px] bg-zinc-900 light:bg-white w-full h-full overflow-hidden border-none light:border-solid light:border light:border-theme-modal-border"
+      >
+        {isMobile && <SidebarMobileHeader />}
+        <TextSizeMenu />
+        <WorkspaceModelPicker workspaceSlug={workspace.slug} />
+        <DnDFileUploaderWrapper>
+          <div className="flex flex-col h-full w-full items-center justify-center">
+            <div className="flex flex-col items-center w-full max-w-[750px]">
+              <h1 className="text-white text-xl md:text-2xl mb-11 text-center">
+                {t("main-page.greeting")}
+              </h1>
+              <PromptInput
+                workspace={workspace}
+                submit={handleSubmit}
+                isStreaming={loadingResponse}
+                sendCommand={sendCommand}
+                attachments={files}
+                centered={true}
+              />
+              <QuickActions
+                hasAvailableWorkspace={!!workspace}
+                onCreateAgent={() => navigate(paths.settings.agentSkills())}
+                onEditWorkspace={() =>
+                  navigate(
+                    paths.workspace.settings.generalAppearance(workspace.slug)
+                  )
+                }
+                onUploadDocument={() =>
+                  document.getElementById("dnd-chat-file-uploader")?.click()
+                }
+              />
+            </div>
+            <SuggestedMessages
+              suggestedMessages={workspace?.suggestedMessages}
+              sendCommand={sendCommand}
+            />
           </div>
-          <MemoriesSidebar workspace={workspace} />
-        </div>
-      </ChatSidebarProvider>
+        </DnDFileUploaderWrapper>
+        <ChatTooltips />
+      </div>
     );
   }
 
   return (
-    <ChatSidebarProvider>
+    <SourcesSidebarProvider>
       <div
         style={{ height: isMobile ? "100%" : "calc(100% - 32px)" }}
         className="relative flex md:ml-[2px] md:mr-[16px] md:my-[16px] w-full h-full z-[2]"
       >
-        <ChatSettingsMenu />
+        <TextSizeMenu />
         <div className="flex-1 min-w-0 transition-all duration-500 relative md:rounded-[16px] bg-zinc-900 light:bg-white text-white light:text-slate-900 h-full overflow-hidden border-none light:border-solid light:border light:border-theme-modal-border">
           {isMobile && <SidebarMobileHeader />}
           <WorkspaceModelPicker workspaceSlug={workspace.slug} />
@@ -522,8 +481,7 @@ export default function ChatContainer({
           <ChatTooltips />
         </div>
         <SourcesSidebar />
-        <MemoriesSidebar workspace={workspace} />
       </div>
-    </ChatSidebarProvider>
+    </SourcesSidebarProvider>
   );
 }
